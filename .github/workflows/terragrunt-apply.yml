@@ -1,45 +1,64 @@
 # Reusable workflow: terragrunt apply (MAKES changes in Azure)
 #
-# Called from another repository with "uses:" and a release tag. Runs in the
-# CALLER's repository, so it checks out the caller's code and uses the caller's
-# GitHub environment (approval rules, allowed branches and secrets).
+#   validate (no Azure access) --> apply
 #
 # The caller must grant "id-token: write" and pass "secrets: inherit". The
-# GitHub environment must hold AZURE_CLIENT_ID, AZURE_TENANT_ID and
+# GitHub environment must hold the secrets AZURE_CLIENT_ID, AZURE_TENANT_ID and
 # AZURE_SUBSCRIPTION_ID. They are IDs, not passwords; keeping them as secrets
 # masks them in public logs.
-name: Terragrunt apply
+name: Terragrunt apply (reusable)
 
 on:
   workflow_call:
     inputs:
       environment:
-        description: GitHub environment to run in, e.g. dev
+        description: dev or prod. Also the GitHub environment the job runs in
         type: string
         required: true
-      working-directory:
-        description: Folder with one or more Terragrunt units, e.g. dev/resource-group
+      directory:
+        description: Folder inside the environment, e.g. resource-group, or . for all of it
         type: string
         required: true
-      terraform-version:
-        type: string
-        default: "1.17.3"
 
 permissions:
   contents: read
-  id-token: write # request the OIDC token for the Azure login
-
-env:
-  # Change these two together: the checksum belongs to this exact version.
-  TERRAGRUNT_VERSION: v1.2.4
-  TERRAGRUNT_SHA256: 333353b0cf5de257062f8794028f6dafe3c321782776b3ae8462954afa740bf7
 
 jobs:
-  apply:
-    name: apply (${{ inputs.working-directory }})
+  validate:
+    name: validate
     runs-on: ubuntu-24.04
-    environment: ${{ inputs.environment }}
+    timeout-minutes: 5
+    outputs:
+      target: ${{ steps.check.outputs.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # This workflow runs in the caller's repository, so it fetches its own
+      # helper actions, at exactly the version the caller asked for.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .shared
+          persist-credentials: false
+
+      - id: check
+        uses: ./.shared/actions/validate-terragrunt-target
+        with:
+          environment: ${{ inputs.environment }}
+          directory: ${{ inputs.directory }}
+
+  apply:
+    name: apply
+    needs: validate
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write # request the OIDC token for the Azure login
     env:
       # Terraform exchanges GitHub's short-lived OIDC token for Azure access.
       ARM_USE_OIDC: "true"
@@ -48,7 +67,7 @@ jobs:
       ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       TF_IN_AUTOMATION: "true"
       TG_NON_INTERACTIVE: "true"
-      WORKING_DIRECTORY: ${{ inputs.working-directory }}
+      TARGET: ${{ needs.validate.outputs.target }}
     steps:
       - name: Check that the Azure IDs are set
         run: |
@@ -63,19 +82,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      # This workflow runs in the caller's repository, so it fetches its own
+      # helper actions, at exactly the version the caller asked for.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          terraform_version: ${{ inputs.terraform-version }}
-          terraform_wrapper: false
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .shared
+          persist-credentials: false
 
-      - name: Install Terragrunt and verify its checksum
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/terragrunt" "https://github.com/gruntwork-io/terragrunt/releases/download/${TERRAGRUNT_VERSION}/terragrunt_linux_amd64"
-          echo "${TERRAGRUNT_SHA256}  $RUNNER_TEMP/terragrunt" | sha256sum --check
-          sudo install -m 0755 "$RUNNER_TEMP/terragrunt" /usr/local/bin/terragrunt
+      - uses: ./.shared/actions/setup-terragrunt
 
       # Re-plans each unit just before applying it, in dependency order. On a
       # first deployment later units need real values from earlier ones, so a
       # plan saved in advance would contain placeholders. Review a plan run first.
       - name: terragrunt apply
-        run: terragrunt run --all --working-dir "$WORKING_DIRECTORY" -- apply -input=false -auto-approve
+        run: terragrunt run --all --working-dir "$TARGET" -- apply -input=false -auto-approve

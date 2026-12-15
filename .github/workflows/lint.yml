@@ -1,0 +1,54 @@
+# Reusable workflow: lints shell scripts, GitHub workflows and Terragrunt files.
+# Needs no Azure access.
+name: Lint (reusable)
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      # Change these two together: the checksum belongs to this exact version.
+      ACTIONLINT_VERSION: "1.7.12"
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # This workflow runs in the caller's repository, so it fetches its own
+      # helper actions, at exactly the version the caller asked for.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .shared
+          persist-credentials: false
+
+      - uses: ./.shared/actions/setup-terragrunt
+
+      - name: shellcheck
+        run: find . -name '*.sh' -not -path './.shared/*' -print0 | xargs -0 -r shellcheck
+
+      - name: Install actionlint and verify its checksum
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/actionlint.tar.gz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+
+      # actionlint 1.7.12 doesn't know these two documented GitHub properties
+      # yet, so only that exact message is ignored.
+      - name: actionlint
+        if: always()
+        run: |
+          "$RUNNER_TEMP/actionlint" -color -ignore 'property "workflow_(sha|repository)" is not defined in object type'
+
+      - name: terragrunt hcl fmt
+        if: always()
+        run: terragrunt hcl fmt --check --diff

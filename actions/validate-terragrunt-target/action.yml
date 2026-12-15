@@ -1,0 +1,29 @@
+name: Validate Terragrunt target
+description: Checks the chosen environment, branch and directory before anything signs in to Azure.
+
+inputs:
+  environment:
+    description: dev or prod
+    required: true
+  directory:
+    description: Folder inside the environment, e.g. resource-group, or . for the whole environment
+    required: true
+
+outputs:
+  target:
+    description: Folder to run in, e.g. dev/resource-group
+    value: ${{ steps.check.outputs.target }}
+
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      env:
+        ENVIRONMENT: ${{ inputs.environment }}
+        DIRECTORY: ${{ inputs.directory }}
+        GIT_REF: ${{ github.ref }}
+      run: |
+        target=$("$GITHUB_ACTION_PATH/validate-target.sh")
+        echo "Target: $target"
+        echo "target=$target" >> "$GITHUB_OUTPUT"
