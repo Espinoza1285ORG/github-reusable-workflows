@@ -1,5 +1,5 @@
 name: Validate Terragrunt target
-description: Checks the chosen environment, branch and directory before anything signs in to Azure.
+description: Checks the chosen environment, branch, directory and (for destroy) confirmation before anything signs in to Azure.
 
 inputs:
   environment:
@@ -8,6 +8,14 @@ inputs:
   directory:
     description: Folder inside the environment, e.g. resource-group, or . for the whole environment
     required: true
+  require-confirmation:
+    description: '"true" for destroy: the confirmation must be the exact target'
+    required: false
+    default: "false"
+  confirmation:
+    description: What the person typed to confirm, e.g. dev/acr
+    required: false
+    default: ""
 
 outputs:
   target:
@@ -23,6 +31,8 @@ runs:
         ENVIRONMENT: ${{ inputs.environment }}
         DIRECTORY: ${{ inputs.directory }}
         GIT_REF: ${{ github.ref }}
+        REQUIRE_CONFIRMATION: ${{ inputs.require-confirmation }}
+        CONFIRMATION: ${{ inputs.confirmation }}
       run: |
         target=$("$GITHUB_ACTION_PATH/validate-target.sh")
         echo "Target: $target"

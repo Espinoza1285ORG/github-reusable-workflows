@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks the choices made in "Run workflow" BEFORE anything signs in to Azure.
-# Input (environment variables): ENVIRONMENT, DIRECTORY, GIT_REF.
+# Input (environment variables): ENVIRONMENT, DIRECTORY, GIT_REF, and for
+# destroy also CONFIRMATION, which must be the exact target, e.g. dev/acr.
 # On success prints the folder to run in, e.g. "dev/resource-group".
 # Run from the root of the repository that holds the dev/ and prod/ folders.
 set -euo pipefail
@@ -43,6 +44,12 @@ fi
 
 if [[ -z "$(find "$target" -name terragrunt.hcl -not -path '*/.terragrunt-cache/*' -print -quit)" ]]; then
   fail "Directory $target contains no Terragrunt units."
+fi
+
+# Destroy only: the person must type the exact target, so a wrong choice in a
+# dropdown can't delete the wrong thing.
+if [[ "${REQUIRE_CONFIRMATION:-false}" == "true" && "${CONFIRMATION:-}" != "$target" ]]; then
+  fail "To destroy, type exactly $target in the confirmation box."
 fi
 
 echo "$target"
