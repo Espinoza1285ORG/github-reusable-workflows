@@ -62,6 +62,27 @@ rejects "a command substitution" dev '$(id)' "$main" "Directory must look like"
 rejects "a folder that does not exist" dev network/vnet "$main" "does not exist"
 rejects "a folder without units" dev empty "$main" "contains no Terragrunt units"
 
+# Destroy: the confirmation must be exactly the target.
+# confirms <accepts|rejects> <description> <environment> <directory> <confirmation> <expected output or message part> [ref]
+confirms() {
+  local out ok=false
+  if out=$(ENVIRONMENT=$3 DIRECTORY=$4 GIT_REF=${7:-$main} REQUIRE_CONFIRMATION=true CONFIRMATION=$5 "$script" 2>&1); then
+    [[ "$1" == "accepts" && "$out" == "$6" ]] && ok=true
+  else
+    [[ "$1" == "rejects" && "$out" == *"$6"* ]] && ok=true
+  fi
+  report "$ok" "$1 $2" "$out"
+}
+
+confirms accepts "destroy with the exact target" dev resource-group dev/resource-group dev/resource-group
+confirms accepts "destroy of a whole environment" dev . dev dev
+confirms rejects "destroy with an empty confirmation" dev resource-group "" "type exactly dev/resource-group"
+confirms rejects "destroy without the environment" dev resource-group resource-group "type exactly dev/resource-group"
+confirms rejects "destroy of the other environment's target" dev resource-group prod/resource-group "type exactly dev/resource-group"
+confirms rejects "destroy with different capitals" dev resource-group Dev/Resource-Group "type exactly dev/resource-group"
+confirms rejects "destroy confirmed with a trailing space" dev resource-group "dev/resource-group " "type exactly dev/resource-group"
+confirms rejects "destroy of prod from a feature branch" prod resource-group prod/resource-group "only be deployed from the main branch" "$feature"
+
 echo
 echo "$passed passed, $failed failed"
 [[ "$failed" == "0" ]]

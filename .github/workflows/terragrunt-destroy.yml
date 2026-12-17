@@ -1,0 +1,111 @@
+# Reusable workflow: terragrunt destroy (DELETES resources in Azure)
+#
+#   validate, incl. typed confirmation (no Azure access) --> destroy
+#
+# The caller must grant "id-token: write" and pass "secrets: inherit". The
+# GitHub environment must hold the secrets AZURE_CLIENT_ID, AZURE_TENANT_ID and
+# AZURE_SUBSCRIPTION_ID. They are IDs, not passwords; keeping them as secrets
+# masks them in public logs.
+name: Terragrunt destroy (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: dev or prod. Also the GitHub environment the job runs in
+        type: string
+        required: true
+      directory:
+        description: Folder inside the environment, e.g. resource-group, or . for all of it
+        type: string
+        required: true
+      confirmation:
+        description: The exact target, e.g. dev/acr, typed by the person running it
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      target: ${{ steps.check.outputs.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # This workflow runs in the caller's repository, so it fetches its own
+      # helper actions, at exactly the version the caller asked for.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .shared
+          persist-credentials: false
+
+      - id: check
+        uses: ./.shared/actions/validate-terragrunt-target
+        with:
+          environment: ${{ inputs.environment }}
+          directory: ${{ inputs.directory }}
+          require-confirmation: "true"
+          confirmation: ${{ inputs.confirmation }}
+
+  destroy:
+    name: destroy
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write # request the OIDC token for the Azure login
+    env:
+      # Terraform exchanges GitHub's short-lived OIDC token for Azure access.
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_IN_AUTOMATION: "true"
+      TG_NON_INTERACTIVE: "true"
+      TARGET: ${{ needs.validate.outputs.target }}
+    steps:
+      - name: Check that the Azure IDs are set
+        run: |
+          for name in ARM_CLIENT_ID ARM_TENANT_ID ARM_SUBSCRIPTION_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::$name is empty. Set the AZURE_* secrets in the GitHub environment."
+              exit 1
+            fi
+          done
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # This workflow runs in the caller's repository, so it fetches its own
+      # helper actions, at exactly the version the caller asked for.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .shared
+          persist-credentials: false
+
+      - uses: ./.shared/actions/setup-terragrunt
+
+      # Re-plans each unit just before applying it, in dependency order. On a
+      # first deployment later units need real values from earlier ones, so a
+      # plan saved in advance would contain placeholders. Review a plan run first.
+      # The log first lists everything that will be deleted.
+      - name: terragrunt plan -destroy
+        run: terragrunt run --all --working-dir "$TARGET" -- plan -destroy -input=false
+
+      # Deletes in reverse dependency order: units that depend on others go first.
+      - name: terragrunt destroy
+        run: terragrunt run --all --working-dir "$TARGET" -- destroy -input=false -auto-approve

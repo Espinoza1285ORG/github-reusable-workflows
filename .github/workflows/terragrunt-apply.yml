@@ -19,6 +19,11 @@ on:
         description: Folder inside the environment, e.g. resource-group, or . for all of it
         type: string
         required: true
+      deploy-aks:
+        description: Also create or update AKS. Off by default, because AKS is billed every hour it exists
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -68,6 +73,9 @@ jobs:
       TF_IN_AUTOMATION: "true"
       TG_NON_INTERACTIVE: "true"
       TARGET: ${{ needs.validate.outputs.target }}
+      # Sets the deploy_aks feature flag in the Terragrunt units. With it off,
+      # the AKS unit skips itself during apply.
+      TG_FEATURE: deploy_aks=${{ inputs.deploy-aks }}
     steps:
       - name: Check that the Azure IDs are set
         run: |
@@ -96,5 +104,8 @@ jobs:
       # Re-plans each unit just before applying it, in dependency order. On a
       # first deployment later units need real values from earlier ones, so a
       # plan saved in advance would contain placeholders. Review a plan run first.
+      - name: Show whether AKS is included
+        run: echo "deploy_aks = ${{ inputs.deploy-aks }}"
+
       - name: terragrunt apply
         run: terragrunt run --all --working-dir "$TARGET" -- apply -input=false -auto-approve
