@@ -111,15 +111,27 @@ jobs:
 
       # Immutable versioning: a tag, once pushed, always means the same image.
       # Re-running for the same commit fails here instead of silently replacing it.
+      #
+      # Asks the registry itself (needs only AcrPush). "az acr repository show"
+      # is not used: it looks the registry up in Azure first, which AcrPush may
+      # not allow, and that error would look the same as "tag not found".
+      # Three outcomes: found -> stop; "not found" -> new; anything else (e.g.
+      # 401 Unauthorized) -> fail, so the check can never pass by accident.
       - name: Refuse to overwrite an existing tag
         env:
-          TAG: ${{ steps.ref.outputs.tag }}
+          REF: ${{ steps.ref.outputs.image }}:${{ steps.ref.outputs.tag }}
         run: |
-          if az acr repository show --name "$REGISTRY" --image "$IMAGE_NAME:$TAG" --output none 2>/dev/null; then
-            echo "::error::$IMAGE_NAME:$TAG already exists in $REGISTRY. Tags are never overwritten; push a new commit instead."
+          if out=$(docker buildx imagetools inspect "$REF" --format '{{json .Manifest}}' 2>&1); then
+            digest=$(jq -r .digest <<<"$out" 2>/dev/null || true)
+            echo "::error::$REF already exists (${digest:-unknown digest}). Tags are never overwritten; push a new commit instead."
+            exit 1
+          elif grep -qE ': not found$' <<<"$out"; then
+            echo "$REF is new."
+          else
+            echo "::error::Could not check whether $REF exists:"
+            echo "$out"
             exit 1
           fi
-          echo "$IMAGE_NAME:$TAG is new."
 
       - uses: ./.shared/actions/docker-build-scan
         with:
