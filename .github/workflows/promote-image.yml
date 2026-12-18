@@ -1,0 +1,120 @@
+# Reusable workflow: PROMOTE an image from one registry to another WITHOUT
+# rebuilding it, e.g. dev ACR -> prod ACR.
+#
+# The image is copied by DIGEST (sha256:...), the fingerprint of its exact
+# contents, and the copy is checked to have the SAME digest. So prod runs
+# byte-for-byte the image that was tested in dev. Rebuilding instead could pick
+# up newer base layers or packages and produce a different, untested image.
+#
+# Runs in the TARGET GitHub environment (e.g. prod): its protection rules
+# (main only, required approval) apply, and its identity signs in. That
+# identity needs AcrPull on the source registry and AcrPush on the target.
+name: Promote image (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Target GitHub environment, e.g. prod (its AZURE_* secrets sign in; its protection rules apply)
+        type: string
+        required: true
+      source-registry:
+        description: ACR to copy from, without .azurecr.io, e.g. acrespinozadeveus2
+        type: string
+        required: true
+      target-registry:
+        description: ACR to copy to, without .azurecr.io, e.g. acrespinozaprodeus2
+        type: string
+        required: true
+      image-name:
+        description: Image (repository) name, e.g. python-demo-app
+        type: string
+        required: true
+      tag:
+        description: Tag of the image in the source registry (short Git commit), e.g. 3f2c1ab
+        type: string
+        required: true
+    outputs:
+      image:
+        description: Image in the target registry, without tag
+        value: ${{ jobs.promote.outputs.image }}
+      digest:
+        description: Digest of the promoted image (identical in both registries)
+        value: ${{ jobs.promote.outputs.digest }}
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    name: copy by digest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write # request the OIDC token for the Azure login
+    outputs:
+      image: ${{ steps.copy.outputs.image }}
+      digest: ${{ steps.copy.outputs.digest }}
+    env:
+      SOURCE: ${{ inputs.source-registry }}
+      TARGET: ${{ inputs.target-registry }}
+      IMAGE_NAME: ${{ inputs.image-name }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Check inputs
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          for r in "$SOURCE" "$TARGET"; do
+            [[ "$r" =~ ^[a-z0-9]{5,50}$ ]] || fail "Registry '$r' must be an ACR name: 5-50 lowercase letters or digits."
+          done
+          [[ "$SOURCE" != "$TARGET" ]] || fail "Source and target registries must differ."
+          [[ "$IMAGE_NAME" =~ ^[a-z0-9]+([._-][a-z0-9]+)*$ ]] || fail "image-name must be lowercase letters, digits, '.', '_' or '-'."
+          [[ "$TAG" =~ ^[0-9a-f]{7,40}$ ]] || fail "tag must be a Git commit SHA (7-40 hex characters), never 'latest'."
+
+      - name: Sign in to Azure (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign in to both registries
+        run: |
+          az acr login --name "$SOURCE"
+          az acr login --name "$TARGET"
+
+      - name: Copy the image by digest
+        id: copy
+        run: |
+          set -euo pipefail
+          src="$SOURCE.azurecr.io/$IMAGE_NAME"
+          dst="$TARGET.azurecr.io/$IMAGE_NAME"
+
+          # 1. Resolve the tag to its digest ONCE; from here on only the digest is used.
+          digest=$(docker buildx imagetools inspect "$src:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::$src:$TAG was not found."; exit 1; }
+
+          # 2. Same tag already in the target? Fine only if it is the same image.
+          if existing=$(docker buildx imagetools inspect "$dst:$TAG" --format '{{json .Manifest}}' 2>/dev/null | jq -r .digest) && [[ -n "$existing" ]]; then
+            [[ "$existing" == "$digest" ]] || { echo "::error::$dst:$TAG already exists with a DIFFERENT digest ($existing). Refusing to overwrite."; exit 1; }
+            echo "$dst:$TAG already holds this exact image; nothing to copy."
+          else
+            # 3. Registry-to-registry copy of the manifest and layers, as-is.
+            #    No build, no "docker pull" to disk.
+            docker buildx imagetools create --tag "$dst:$TAG" "$src@$digest"
+          fi
+
+          # 4. Prove it: the copy must have the identical digest.
+          copied=$(docker buildx imagetools inspect "$dst:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$copied" == "$digest" ]] || { echo "::error::Digest changed during the copy ($digest -> $copied)."; exit 1; }
+
+          echo "image=$dst" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Promoted without rebuilding"
+            echo "- From: \`$src:$TAG\`"
+            echo "- To: \`$dst:$TAG\`"
+            echo "- Digest (identical in both): \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"

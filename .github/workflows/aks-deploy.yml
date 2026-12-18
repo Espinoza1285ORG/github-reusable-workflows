@@ -1,0 +1,220 @@
+# Reusable workflow: deploy to AKS and prove the app is healthy.
+#
+#   sign in (OIDC, ONE namespace only) --> render manifests with the image
+#   pinned by digest --> server dry run --> apply --> wait for the rollout
+#   --> check the image actually running --> /health and /version over the
+#   public IP
+#
+# The identity needs, on the AKS managed namespace only: "Azure Kubernetes
+# Service Namespace User" (get credentials) and "Azure Kubernetes Service RBAC
+# Writer" (create and update objects). It cannot touch anything else in the
+# cluster, which is why the manifests must NOT contain a Namespace object (the
+# infrastructure pipeline creates the namespace).
+#
+# The caller must grant "id-token: write" and pass "secrets: inherit".
+name: AKS deploy (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub environment to run in (its AZURE_* secrets sign in), e.g. dev
+        type: string
+        required: true
+      resource-group:
+        description: Resource group of the AKS cluster
+        type: string
+        required: true
+      cluster-name:
+        description: AKS cluster name
+        type: string
+        required: true
+      namespace:
+        description: AKS managed namespace to deploy into
+        type: string
+        required: true
+      overlay:
+        description: Kustomize folder to deploy, e.g. k8s/overlays/dev
+        type: string
+        required: true
+      image:
+        description: Registry image without tag, e.g. acrespinozadeveus2.azurecr.io/python-demo-app
+        type: string
+        required: true
+      digest:
+        description: Image digest to deploy (sha256:...). Deploying by digest guarantees the exact image
+        type: string
+        required: true
+      expected-version:
+        description: Value /version must report as git_sha (the short Git commit), proving the new build is live
+        type: string
+        required: true
+      deployment:
+        description: Deployment name to wait for
+        type: string
+        required: true
+      service:
+        description: LoadBalancer Service name used for the health check
+        type: string
+        required: true
+      rollout-timeout:
+        description: How long to wait for the rollout, e.g. 5m
+        type: string
+        required: false
+        default: 5m
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: deploy and verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write # request the OIDC token for the Azure login
+    env:
+      RESOURCE_GROUP: ${{ inputs.resource-group }}
+      CLUSTER_NAME: ${{ inputs.cluster-name }}
+      NAMESPACE: ${{ inputs.namespace }}
+      OVERLAY: ${{ inputs.overlay }}
+      IMAGE: ${{ inputs.image }}
+      DIGEST: ${{ inputs.digest }}
+      EXPECTED_VERSION: ${{ inputs.expected-version }}
+      DEPLOYMENT: ${{ inputs.deployment }}
+      SERVICE: ${{ inputs.service }}
+      ROLLOUT_TIMEOUT: ${{ inputs.rollout-timeout }}
+    steps:
+      - name: Check inputs
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          name='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+          [[ "$NAMESPACE" =~ $name ]] || fail "namespace is not a valid Kubernetes name."
+          [[ "$DEPLOYMENT" =~ $name ]] || fail "deployment is not a valid Kubernetes name."
+          [[ "$SERVICE" =~ $name ]] || fail "service is not a valid Kubernetes name."
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "digest must look like sha256:<64 hex characters>."
+          [[ "$IMAGE" =~ ^[a-z0-9]{5,50}\.azurecr\.io/[a-z0-9._/-]+$ ]] || fail "image must be <acr>.azurecr.io/<name>, without a tag."
+          [[ "$OVERLAY" != /* && "$OVERLAY" != *..* ]] || fail "overlay must be a path inside the repository."
+          [[ "$ROLLOUT_TIMEOUT" =~ ^[0-9]+[sm]$ ]] || fail "rollout-timeout must look like 300s or 5m."
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Sign in to Azure (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
+
+      # The cluster has local accounts disabled: kubectl must sign in with
+      # Entra ID, which kubelogin does using the az login above.
+      - uses: azure/use-kubelogin@0ce7c36141aa27d4934872cf00b0120804c98a29 # v1.3
+
+      # "namespace get-credentials" (not "aks get-credentials") only needs the
+      # Namespace User role on this one namespace.
+      - name: Get credentials for the namespace
+        run: |
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          az aks namespace get-credentials --resource-group "$RESOURCE_GROUP" --cluster-name "$CLUSTER_NAME" --name "$NAMESPACE" --file "$KUBECONFIG" --overwrite-existing
+          kubelogin convert-kubeconfig -l azurecli --kubeconfig "$KUBECONFIG"
+          echo "KUBECONFIG=$KUBECONFIG" >> "$GITHUB_ENV"
+
+      # Render the overlay, then pin the container image to this exact digest
+      # with a second, temporary kustomization. The repository is not changed.
+      # (One app container per deployment is assumed.)
+      - name: Render manifests
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/deploy"
+          mkdir -p "$work"
+          kubectl kustomize "$OVERLAY" > "$work/rendered.yaml"
+
+          # The image the overlay set, e.g. myacr.azurecr.io/app:0.1.0 -> myacr.azurecr.io/app
+          current=$(awk '/^[[:space:]]*image:/ {print $2; exit}' "$work/rendered.yaml")
+          [[ -n "$current" ]] || { echo "::error::No container image found in $OVERLAY."; exit 1; }
+          current="${current%@*}"
+          [[ "${current##*/}" == *:* ]] && current="${current%:*}"
+
+          cat > "$work/kustomization.yaml" <<YAML
+          apiVersion: kustomize.config.k8s.io/v1beta1
+          kind: Kustomization
+          resources:
+            - rendered.yaml
+          images:
+            - name: ${current}
+              newName: ${IMAGE}
+              digest: ${DIGEST}
+          YAML
+          kubectl kustomize "$work" > "$work/final.yaml"
+
+          if grep -qE '^kind: Namespace$' "$work/final.yaml"; then
+            echo "::error::The manifests contain a Namespace object. The namespace is created by the infrastructure pipeline; remove it from the manifests."
+            exit 1
+          fi
+          grep -qF "image: ${IMAGE}@${DIGEST}" "$work/final.yaml" \
+            || { echo "::error::The image was not pinned to ${IMAGE}@${DIGEST}."; exit 1; }
+          echo "WORK=$work" >> "$GITHUB_ENV"
+          echo "Image pinned to ${IMAGE}@${DIGEST}"
+
+      # The API server checks everything (schemas, permissions, quotas)
+      # without changing anything, so mistakes fail here, before a real change.
+      - name: Server-side dry run
+        run: kubectl apply --namespace "$NAMESPACE" --dry-run=server -f "$WORK/final.yaml"
+
+      - name: Apply
+        run: kubectl apply --namespace "$NAMESPACE" -f "$WORK/final.yaml"
+
+      - name: Wait for the rollout
+        run: kubectl rollout status --namespace "$NAMESPACE" "deployment/$DEPLOYMENT" --timeout "$ROLLOUT_TIMEOUT"
+
+      - name: Check the running image
+        run: |
+          running=$(kubectl get deployment "$DEPLOYMENT" --namespace "$NAMESPACE" -o jsonpath='{.spec.template.spec.containers[0].image}')
+          echo "Running: $running"
+          [[ "$running" == "${IMAGE}@${DIGEST}" ]] || { echo "::error::Deployment runs $running, expected ${IMAGE}@${DIGEST}."; exit 1; }
+
+      # End-to-end check through the public load balancer, like a real user.
+      - name: Health check
+        run: |
+          set -euo pipefail
+          ip=""
+          for _ in $(seq 1 30); do   # up to 5 minutes for Azure to assign the public IP
+            ip=$(kubectl get service "$SERVICE" --namespace "$NAMESPACE" -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+            [[ -n "$ip" ]] && break
+            echo "Waiting for the public IP..."
+            sleep 10
+          done
+          [[ -n "$ip" ]] || { echo "::error::The service got no public IP within 5 minutes."; exit 1; }
+
+          url="http://$ip"
+          curl --fail --silent --show-error --retry 10 --retry-delay 6 --retry-all-errors --max-time 10 "$url/health" | tee "$RUNNER_TEMP/health.json"
+          echo
+          [[ "$(jq -r .status "$RUNNER_TEMP/health.json")" == "ok" ]] || { echo "::error::/health did not report ok."; exit 1; }
+
+          curl --fail --silent --show-error --retry 5 --retry-delay 5 --retry-all-errors --max-time 10 "$url/version" | tee "$RUNNER_TEMP/version.json"
+          echo
+          live=$(jq -r .git_sha "$RUNNER_TEMP/version.json")
+          [[ "$live" == "$EXPECTED_VERSION" ]] || { echo "::error::/version reports $live, expected $EXPECTED_VERSION."; exit 1; }
+
+          {
+            echo "### Deployed and healthy"
+            echo "- URL: $url"
+            echo "- Image: \`${IMAGE}@${DIGEST}\`"
+            echo "- /health: ok"
+            echo "- /version git_sha: \`$live\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Only on failure: show what Kubernetes knows, to make debugging easier.
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl get deployment,replicaset,pod,service --namespace "$NAMESPACE" -o wide || true
+          kubectl describe deployment "$DEPLOYMENT" --namespace "$NAMESPACE" || true
+          kubectl get events --namespace "$NAMESPACE" --sort-by=.lastTimestamp | tail -30 || true
+          kubectl logs "deployment/$DEPLOYMENT" --namespace "$NAMESPACE" --tail 50 || true

@@ -8,11 +8,17 @@ CI/CD logic shared by the other repositories.
 | `terragrunt-apply.yml` | Checks the choices, then makes the changes in dependency order. AKS only with `deploy-aks: true` | Yes |
 | `terragrunt-destroy.yml` | Checks the choices and the typed confirmation, lists what will be deleted, then deletes it in reverse order | Yes |
 | `lint.yml` | shellcheck, actionlint and Terragrunt formatting | No |
+| `python-ci.yml` | ruff lint, ruff formatting check and pytest | No |
+| `docker-build-scan.yml` | Builds the image and scans it with Trivy, without pushing. For pull requests | No |
+| `docker-publish.yml` | Builds, scans and pushes to ACR, tagged with the Git commit. Refuses to overwrite a tag. Outputs the digest | Yes |
+| `promote-image.yml` | Copies an image by digest from one ACR to another (dev to prod) without rebuilding, and checks the digest is unchanged | Yes |
+| `aks-deploy.yml` | Deploys a Kustomize overlay to one AKS managed namespace with the image pinned by digest, waits for the rollout, then checks `/health` and `/version` over the public IP | Yes |
 
 | Composite action | Does |
 |---|---|
 | `validate-terragrunt-target` | Rejects a wrong branch, environment, directory or destroy confirmation before any Azure login |
 | `setup-terragrunt` | Installs the pinned Terraform and Terragrunt versions |
+| `docker-build-scan` | Builds an image into the local Docker and fails on fixable HIGH/CRITICAL vulnerabilities (Trivy) |
 
 A **reusable workflow** is a set of jobs another workflow calls. A **composite
 action** is a set of steps used inside a job.
@@ -48,6 +54,92 @@ and `AZURE_SUBSCRIPTION_ID`. Sign-in uses OIDC, so there is no client secret.
 
 `deploy-aks` sets Terragrunt's `deploy_aks` feature flag (`TG_FEATURE`). The AKS
 unit in the caller's repository decides what the flag does.
+
+## App workflows
+
+The app's CI/CD (e.g. `python-demo-app`) chains them like this:
+
+```
+pull request:  python-ci --> docker-build-scan                        (no Azure)
+main:          python-ci --> docker-publish (dev ACR) --> aks-deploy (dev)
+promote:       promote-image (dev ACR -> prod ACR) --> aks-deploy (prod)
+```
+
+```yaml
+jobs:
+  test:
+    uses: Espinoza1285ORG/github-reusable-workflows/.github/workflows/python-ci.yml@v0.4.0
+
+  publish:
+    needs: test
+    permissions:
+      contents: read
+      id-token: write
+    uses: Espinoza1285ORG/github-reusable-workflows/.github/workflows/docker-publish.yml@v0.4.0
+    with:
+      environment: dev
+      registry: acrespinozadeveus2
+      image-name: python-demo-app
+    secrets: inherit
+
+  deploy:
+    needs: publish
+    permissions:
+      contents: read
+      id-token: write
+    uses: Espinoza1285ORG/github-reusable-workflows/.github/workflows/aks-deploy.yml@v0.4.0
+    with:
+      environment: dev
+      resource-group: rg-espinoza-dev-eus2
+      cluster-name: aks-espinoza-dev-eus2
+      namespace: python-demo-app
+      overlay: k8s/overlays/dev
+      image: ${{ needs.publish.outputs.image }}
+      digest: ${{ needs.publish.outputs.digest }}
+      expected-version: ${{ needs.publish.outputs.tag }}
+      deployment: python-demo-app
+      service: python-demo-app
+    secrets: inherit
+```
+
+### Why the Git commit, not `latest`
+
+`latest` is overwritten by every push, so it can't tell you what is running and
+can't be rolled back to. A commit tag is pushed once and never overwritten
+(`docker-publish` refuses), and deploys use the **digest** (`sha256:...`), the
+fingerprint of the image's exact content. `/version` reports the same commit,
+so the health check proves the new build is the one serving traffic.
+
+### Promotion without rebuilding
+
+`promote-image` copies the image registry-to-registry by digest and verifies
+the copy has the same digest. Prod therefore runs byte-for-byte the image that
+was tested in dev; a rebuild could pull newer packages and produce an untested
+image.
+
+### App workflow inputs
+
+| Input | Workflows | Meaning |
+|---|---|---|
+| `python-version` | python-ci | Default `3.12`; match the Docker base image |
+| `working-directory` | python-ci | Folder with the app and its requirements. Default `.` |
+| `requirements` | python-ci | Default `requirements-dev.txt`; must include pinned `ruff` and `pytest` |
+| `environment` | publish, promote, deploy | GitHub environment whose `AZURE_*` secrets sign in. For promote, the **target** |
+| `registry` | publish | ACR name without `.azurecr.io` |
+| `image-name` | build-scan, publish, promote | Image repository name, e.g. `python-demo-app` |
+| `context`, `dockerfile` | build-scan, publish | Build folder and Dockerfile. Defaults `.` and `Dockerfile` |
+| `severity` | build-scan, publish | Severities that fail the scan. Default `HIGH,CRITICAL` (only fixable ones fail) |
+| `source-registry`, `target-registry`, `tag` | promote | Copy `tag` from one ACR to the other |
+| `resource-group`, `cluster-name`, `namespace` | deploy | Where to deploy. The namespace must be an AKS managed namespace |
+| `overlay` | deploy | Kustomize folder, e.g. `k8s/overlays/dev`. Must not contain a Namespace object |
+| `image`, `digest` | deploy | Image without tag, and the digest to run |
+| `expected-version` | deploy | Commit `/version` must report |
+| `deployment`, `service` | deploy | Deployment to wait for, LoadBalancer Service to health-check |
+| `rollout-timeout` | deploy | Default `5m` |
+
+Identity permissions needed: **publish** AcrPush on the registry; **promote**
+AcrPull on the source and AcrPush on the target; **deploy** AKS Namespace User
+and AKS RBAC Writer on the managed namespace only.
 
 ## Upgrading from v0.1.0
 

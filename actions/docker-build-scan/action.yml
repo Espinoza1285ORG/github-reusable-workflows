@@ -1,0 +1,86 @@
+# Composite action: build a Docker image into the runner's local Docker and scan
+# it with Trivy. Used by docker-build-scan.yml (pull requests, no push) and
+# docker-publish.yml (main, push after the scan passes), so both run exactly the
+# same build and the same security gate.
+name: Build and scan a Docker image
+description: Builds the image locally (no push) and fails on fixable HIGH/CRITICAL vulnerabilities.
+
+inputs:
+  image:
+    description: Full local image reference to build, e.g. myregistry.azurecr.io/app:3f2c1ab
+    required: true
+  context:
+    description: Docker build context folder
+    required: false
+    default: "."
+  dockerfile:
+    description: Path to the Dockerfile
+    required: false
+    default: Dockerfile
+  app-version:
+    description: Version stamped into the image (APP_VERSION build arg)
+    required: true
+  git-sha:
+    description: Git commit stamped into the image (GIT_SHA build arg)
+    required: true
+  severity:
+    description: Vulnerability severities that fail the scan
+    required: false
+    default: HIGH,CRITICAL
+
+runs:
+  using: composite
+  steps:
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+    - name: Build time
+      id: meta
+      shell: bash
+      run: echo "build-time=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+    # load: true puts the image in the local Docker so Trivy can scan it BEFORE
+    # anything is pushed: a vulnerable image never reaches the registry.
+    # The GitHub Actions cache (type=gha) reuses unchanged layers between runs.
+    - name: Build the image
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: ${{ inputs.context }}
+        file: ${{ inputs.dockerfile }}
+        tags: ${{ inputs.image }}
+        load: true
+        push: false
+        provenance: false
+        build-args: |
+          APP_VERSION=${{ inputs.app-version }}
+          GIT_SHA=${{ inputs.git-sha }}
+          BUILD_TIME=${{ steps.meta.outputs.build-time }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+    # ignore-unfixed: only fail on vulnerabilities that HAVE a fix, i.e. ones we
+    # can actually do something about (update the base image or a package).
+    # Accepted findings can be listed, with a reason, in a .trivyignore file in
+    # the caller's repository.
+    # Pinned to v0.36.0: published after the March 2026 tag compromise, signed
+    # commit, immutable release.
+    - name: Scan the image with Trivy
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        image-ref: ${{ inputs.image }}
+        format: table
+        severity: ${{ inputs.severity }}
+        ignore-unfixed: true
+        vuln-type: os,library
+        exit-code: "1"
+
+    - name: Summary
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        SEVERITY: ${{ inputs.severity }}
+      run: |
+        {
+          echo "### Image built and scanned"
+          echo "- Image: \`$IMAGE\`"
+          echo "- Trivy: no fixable $SEVERITY vulnerabilities"
+        } >> "$GITHUB_STEP_SUMMARY"

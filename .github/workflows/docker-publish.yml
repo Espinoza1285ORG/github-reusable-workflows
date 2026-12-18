@@ -1,0 +1,149 @@
+# Reusable workflow: build, scan and PUSH the image to Azure Container Registry.
+#
+#   sign in (OIDC) --> refuse an existing tag --> build --> scan --> push
+#
+# The tag is the Git commit (first 7 characters), never "latest": each commit
+# gets its own tag that is never overwritten, so you always know exactly which
+# code an image contains, and you can redeploy any earlier version.
+#
+# The caller must grant "id-token: write" and pass "secrets: inherit". The
+# GitHub environment must hold AZURE_CLIENT_ID, AZURE_TENANT_ID and
+# AZURE_SUBSCRIPTION_ID for an identity with AcrPush on the registry.
+name: Docker publish (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub environment to run in (its AZURE_* secrets sign in), e.g. dev
+        type: string
+        required: true
+      registry:
+        description: ACR name without .azurecr.io, e.g. acrespinozadeveus2
+        type: string
+        required: true
+      image-name:
+        description: Image (repository) name, e.g. python-demo-app
+        type: string
+        required: true
+      context:
+        description: Docker build context folder
+        type: string
+        required: false
+        default: "."
+      dockerfile:
+        description: Path to the Dockerfile
+        type: string
+        required: false
+        default: Dockerfile
+      severity:
+        description: Vulnerability severities that fail the scan
+        type: string
+        required: false
+        default: HIGH,CRITICAL
+    outputs:
+      image:
+        description: Image without tag, e.g. acrespinozadeveus2.azurecr.io/python-demo-app
+        value: ${{ jobs.publish.outputs.image }}
+      tag:
+        description: The tag pushed (short Git commit)
+        value: ${{ jobs.publish.outputs.tag }}
+      digest:
+        description: The pushed image's digest (sha256:...), its exact content fingerprint
+        value: ${{ jobs.publish.outputs.digest }}
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: build, scan and push
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write # request the OIDC token for the Azure login
+    outputs:
+      image: ${{ steps.ref.outputs.image }}
+      tag: ${{ steps.ref.outputs.tag }}
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      REGISTRY: ${{ inputs.registry }}
+      IMAGE_NAME: ${{ inputs.image-name }}
+    steps:
+      - name: Check inputs
+        id: ref
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$REGISTRY" =~ ^[a-z0-9]{5,50}$ ]] || fail "registry must be an ACR name: 5-50 lowercase letters or digits, without .azurecr.io."
+          [[ "$IMAGE_NAME" =~ ^[a-z0-9]+([._-][a-z0-9]+)*$ ]] || fail "image-name must be lowercase letters, digits, '.', '_' or '-'."
+          tag="${GITHUB_SHA::7}"
+          image="$REGISTRY.azurecr.io/$IMAGE_NAME"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "Will publish $image:$tag"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # This workflow runs in the caller's repository, so it fetches its own
+      # helper actions, at exactly the version the caller asked for.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .shared
+          persist-credentials: false
+
+      # OIDC: GitHub gives this job a short-lived token, Azure exchanges it for
+      # access. No password is stored anywhere.
+      - name: Sign in to Azure (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign in to the registry
+        run: az acr login --name "$REGISTRY"
+
+      # Immutable versioning: a tag, once pushed, always means the same image.
+      # Re-running for the same commit fails here instead of silently replacing it.
+      - name: Refuse to overwrite an existing tag
+        env:
+          TAG: ${{ steps.ref.outputs.tag }}
+        run: |
+          if az acr repository show --name "$REGISTRY" --image "$IMAGE_NAME:$TAG" --output none 2>/dev/null; then
+            echo "::error::$IMAGE_NAME:$TAG already exists in $REGISTRY. Tags are never overwritten; push a new commit instead."
+            exit 1
+          fi
+          echo "$IMAGE_NAME:$TAG is new."
+
+      - uses: ./.shared/actions/docker-build-scan
+        with:
+          image: ${{ steps.ref.outputs.image }}:${{ steps.ref.outputs.tag }}
+          context: ${{ inputs.context }}
+          dockerfile: ${{ inputs.dockerfile }}
+          app-version: ${{ steps.ref.outputs.tag }}
+          git-sha: ${{ steps.ref.outputs.tag }}
+          severity: ${{ inputs.severity }}
+
+      # Only reached if the scan passed.
+      - name: Push to ACR
+        id: push
+        env:
+          REF: ${{ steps.ref.outputs.image }}:${{ steps.ref.outputs.tag }}
+        run: |
+          docker push "$REF"
+          # The digest identifies the exact content. Deploys and promotions use
+          # it, so they can't pick up a different image by mistake.
+          digest=$(docker buildx imagetools inspect "$REF" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Could not read the pushed image's digest."; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Published"
+            echo "- Image: \`$REF\`"
+            echo "- Digest: \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
