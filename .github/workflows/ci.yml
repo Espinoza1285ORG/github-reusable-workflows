@@ -25,3 +25,17 @@ jobs:
           persist-credentials: false
 
       - run: actions/validate-terragrunt-target/test-validate-target.sh
+
+  # Run the new app workflows against the sample app, so a broken change to
+  # them fails here before it is released.
+  python-ci:
+    uses: ./.github/workflows/python-ci.yml
+    with:
+      working-directory: tests/fixtures/python-app
+
+  docker-build-scan:
+    uses: ./.github/workflows/docker-build-scan.yml
+    with:
+      image-name: sample-app
+      context: tests/fixtures/python-app
+      dockerfile: tests/fixtures/python-app/Dockerfile

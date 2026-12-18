@@ -1,0 +1,68 @@
+# Reusable workflow: build the Docker image and scan it for vulnerabilities,
+# WITHOUT pushing it anywhere. For pull requests. No Azure access.
+name: Docker build and scan (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: Image (repository) name, e.g. python-demo-app
+        type: string
+        required: true
+      context:
+        description: Docker build context folder
+        type: string
+        required: false
+        default: "."
+      dockerfile:
+        description: Path to the Dockerfile
+        type: string
+        required: false
+        default: Dockerfile
+      severity:
+        description: Vulnerability severities that fail the scan
+        type: string
+        required: false
+        default: HIGH,CRITICAL
+
+permissions:
+  contents: read
+
+jobs:
+  build-scan:
+    name: build and scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # This workflow runs in the caller's repository, so it fetches its own
+      # helper actions, at exactly the version the caller asked for.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .shared
+          persist-credentials: false
+
+      - name: Image tag
+        id: tag
+        env:
+          IMAGE_NAME: ${{ inputs.image-name }}
+          # On a pull request github.sha is a temporary merge commit; use the
+          # PR's own latest commit instead.
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          [[ "$IMAGE_NAME" =~ ^[a-z0-9]+([._-][a-z0-9]+)*$ ]] || { echo "::error::image-name must be lowercase letters, digits, '.', '_' or '-'."; exit 1; }
+          echo "short-sha=${SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.shared/actions/docker-build-scan
+        with:
+          image: local/${{ inputs.image-name }}:${{ steps.tag.outputs.short-sha }}
+          context: ${{ inputs.context }}
+          dockerfile: ${{ inputs.dockerfile }}
+          app-version: pr-${{ steps.tag.outputs.short-sha }}
+          git-sha: ${{ steps.tag.outputs.short-sha }}
+          severity: ${{ inputs.severity }}
