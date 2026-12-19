@@ -39,3 +39,12 @@ jobs:
       image-name: sample-app
       context: tests/fixtures/python-app
       dockerfile: tests/fixtures/python-app/Dockerfile
+
+  # The same on GitHub's Arm runner, for AKS nodes with Arm64 CPUs.
+  docker-build-scan-arm64:
+    uses: ./.github/workflows/docker-build-scan.yml
+    with:
+      image-name: sample-app
+      context: tests/fixtures/python-app
+      dockerfile: tests/fixtures/python-app/Dockerfile
+      arch: arm64
