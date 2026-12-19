@@ -41,6 +41,11 @@ on:
         type: string
         required: false
         default: HIGH,CRITICAL
+      arch:
+        description: 'CPU type the image is built for: "amd64" or "arm64". Must match the AKS nodes'
+        type: string
+        required: false
+        default: amd64
     outputs:
       image:
         description: Image without tag, e.g. acrespinozadeveus2.azurecr.io/python-demo-app
@@ -58,7 +63,8 @@ permissions:
 jobs:
   publish:
     name: build, scan and push
-    runs-on: ubuntu-24.04
+    # The runner's CPU matches the image's, so the build needs no slow emulation.
+    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 20
     environment: ${{ inputs.environment }}
     permissions:
@@ -72,6 +78,15 @@ jobs:
       REGISTRY: ${{ inputs.registry }}
       IMAGE_NAME: ${{ inputs.image-name }}
     steps:
+      - name: Check the arch input
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: |
+          if [[ "$ARCH" != "amd64" && "$ARCH" != "arm64" ]]; then
+            echo "::error::arch must be amd64 or arm64 (got '$ARCH')."
+            exit 1
+          fi
+
       - name: Check inputs
         id: ref
         run: |
@@ -141,6 +156,7 @@ jobs:
           app-version: ${{ steps.ref.outputs.tag }}
           git-sha: ${{ steps.ref.outputs.tag }}
           severity: ${{ inputs.severity }}
+          platform: linux/${{ inputs.arch }}
 
       # Only reached if the scan passed.
       - name: Push to ACR

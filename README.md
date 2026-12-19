@@ -128,6 +128,7 @@ image.
 | `registry` | publish | ACR name without `.azurecr.io` |
 | `image-name` | build-scan, publish, promote | Image repository name, e.g. `python-demo-app` |
 | `context`, `dockerfile` | build-scan, publish | Build folder and Dockerfile. Defaults `.` and `Dockerfile` |
+| `arch` | build-scan, publish | `amd64` (default) or `arm64`. Must match the AKS nodes; `arm64` builds on GitHub's Arm runner (free for public repos) |
 | `severity` | build-scan, publish | Severities that fail the scan. Default `HIGH,CRITICAL` (only fixable ones fail) |
 | `source-registry`, `target-registry`, `tag` | promote | Copy `tag` from one ACR to the other |
 | `resource-group`, `cluster-name`, `namespace` | deploy | Where to deploy. The namespace must be an AKS managed namespace |

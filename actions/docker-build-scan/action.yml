@@ -28,6 +28,11 @@ inputs:
     required: false
     default: HIGH,CRITICAL
 
+  platform:
+    description: Platform to build for, linux/amd64 or linux/arm64. Use a runner with the same CPU type
+    required: false
+    default: linux/amd64
+
 runs:
   using: composite
   steps:
@@ -47,6 +52,7 @@ runs:
         context: ${{ inputs.context }}
         file: ${{ inputs.dockerfile }}
         tags: ${{ inputs.image }}
+        platforms: ${{ inputs.platform }} # one only, so it can be loaded and scanned
         load: true
         push: false
         provenance: false
@@ -54,8 +60,20 @@ runs:
           APP_VERSION=${{ inputs.app-version }}
           GIT_SHA=${{ inputs.git-sha }}
           BUILD_TIME=${{ steps.meta.outputs.build-time }}
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
+        # A cache per platform, so amd64 and arm64 builds don't replace each other's.
+        cache-from: type=gha,scope=${{ inputs.platform }}
+        cache-to: type=gha,mode=max,scope=${{ inputs.platform }}
+
+    # Wrong CPU type = the pod crashes with "exec format error". Catch it here.
+    - name: Check the image's platform
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        PLATFORM: ${{ inputs.platform }}
+      run: |
+        actual=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")
+        echo "$IMAGE is $actual"
+        [[ "$actual" == "$PLATFORM" ]] || { echo "::error::Expected $PLATFORM, got $actual."; exit 1; }
 
     # ignore-unfixed: only fail on vulnerabilities that HAVE a fix, i.e. ones we
     # can actually do something about (update the base image or a package).
@@ -78,9 +96,10 @@ runs:
       env:
         IMAGE: ${{ inputs.image }}
         SEVERITY: ${{ inputs.severity }}
+        PLATFORM: ${{ inputs.platform }}
       run: |
         {
           echo "### Image built and scanned"
-          echo "- Image: \`$IMAGE\`"
+          echo "- Image: \`$IMAGE\` ($PLATFORM)"
           echo "- Trivy: no fixable $SEVERITY vulnerabilities"
         } >> "$GITHUB_STEP_SUMMARY"
