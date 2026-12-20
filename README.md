@@ -117,6 +117,14 @@ the copy has the same digest. Prod therefore runs byte-for-byte the image that
 was tested in dev; a rebuild could pull newer packages and produce an untested
 image.
 
+### App secret without storing it in Git
+
+With `secret-name: python-demo-app-secret`, `aks-deploy` creates that Kubernetes
+Secret from the GitHub environment secret `APP_SECRET_KEY`. The Deployment
+refers to it by name (`envFrom: secretRef`). The deploy stops before changing
+anything if the value is missing or the manifests don't use the Secret. A new
+value takes effect at the next deploy, which starts new pods.
+
 ### App workflow inputs
 
 | Input | Workflows | Meaning |
@@ -136,6 +144,7 @@ image.
 | `image`, `digest` | deploy | Image without tag, and the digest to run |
 | `expected-version` | deploy | Commit `/version` must report |
 | `deployment`, `service` | deploy | Deployment to wait for, LoadBalancer Service to health-check |
+| `secret-name` | deploy | Optional. Kubernetes Secret to create from the environment's `APP_SECRET_KEY` secret |
 | `rollout-timeout` | deploy | Default `5m` |
 
 Identity permissions needed: **publish** AcrPush on the registry; **promote**

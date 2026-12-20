@@ -11,6 +11,10 @@
 # cluster, which is why the manifests must NOT contain a Namespace object (the
 # infrastructure pipeline creates the namespace).
 #
+# App secret (optional): with "secret-name", the GitHub environment's
+# APP_SECRET_KEY secret becomes a Kubernetes Secret during the deploy, so its
+# value is never in Git.
+#
 # The caller must grant "id-token: write" and pass "secrets: inherit".
 name: AKS deploy (reusable)
 
@@ -57,6 +61,11 @@ on:
         description: LoadBalancer Service name used for the health check
         type: string
         required: true
+      secret-name:
+        description: Kubernetes Secret to create from the environment's APP_SECRET_KEY secret. The manifests must reference it by this name. Empty means no Secret
+        type: string
+        required: false
+        default: ""
       rollout-timeout:
         description: How long to wait for the rollout, e.g. 5m
         type: string
@@ -85,6 +94,7 @@ jobs:
       EXPECTED_VERSION: ${{ inputs.expected-version }}
       DEPLOYMENT: ${{ inputs.deployment }}
       SERVICE: ${{ inputs.service }}
+      SECRET_NAME: ${{ inputs.secret-name }}
       ROLLOUT_TIMEOUT: ${{ inputs.rollout-timeout }}
     steps:
       - name: Check inputs
@@ -94,6 +104,7 @@ jobs:
           [[ "$NAMESPACE" =~ $name ]] || fail "namespace is not a valid Kubernetes name."
           [[ "$DEPLOYMENT" =~ $name ]] || fail "deployment is not a valid Kubernetes name."
           [[ "$SERVICE" =~ $name ]] || fail "service is not a valid Kubernetes name."
+          [[ -z "$SECRET_NAME" || "$SECRET_NAME" =~ $name ]] || fail "secret-name is not a valid Kubernetes name."
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "digest must look like sha256:<64 hex characters>."
           [[ "$IMAGE" =~ ^[a-z0-9]{5,50}\.azurecr\.io/[a-z0-9._/-]+$ ]] || fail "image must be <acr>.azurecr.io/<name>, without a tag."
           [[ "$OVERLAY" != /* && "$OVERLAY" != *..* ]] || fail "overlay must be a path inside the repository."
@@ -133,8 +144,11 @@ jobs:
       # with a second, temporary kustomization. The repository is not changed.
       # (One app container per deployment is assumed.)
       - name: Render manifests
+        env:
+          APP_SECRET_KEY: ${{ secrets.APP_SECRET_KEY }} # only this step sees the value
         run: |
           set -euo pipefail
+          umask 077 # the rendered files can contain the app secret
           work="$RUNNER_TEMP/deploy"
           mkdir -p "$work"
           kubectl kustomize "$OVERLAY" > "$work/rendered.yaml"
@@ -155,6 +169,25 @@ jobs:
               newName: ${IMAGE}
               digest: ${DIGEST}
           YAML
+
+          # Kustomize adds a hash of the content to the Secret's name and updates
+          # the Deployment to match, so a changed value rolls out new pods.
+          if [[ -n "$SECRET_NAME" ]]; then
+            [[ -n "$APP_SECRET_KEY" ]] || { echo "::error::secret-name is set, but APP_SECRET_KEY is empty. Add it to the GitHub environment."; exit 1; }
+            [[ "$APP_SECRET_KEY" != *$'\n'* ]] || { echo "::error::APP_SECRET_KEY must be a single line."; exit 1; }
+            grep -qE "^[[:space:]]*(- )?name: ${SECRET_NAME}$" "$work/rendered.yaml" \
+              || { echo "::error::The manifests in $OVERLAY don't use a Secret named $SECRET_NAME."; exit 1; }
+            # GitHub hides the value in logs, but not its base64 form. Hide that too.
+            echo "::add-mask::$(printf '%s' "$APP_SECRET_KEY" | base64 -w0)"
+            printf 'APP_SECRET_KEY=%s\n' "$APP_SECRET_KEY" > "$work/secret.env"
+            cat >> "$work/kustomization.yaml" <<YAML
+          namespace: ${NAMESPACE}
+          secretGenerator:
+            - name: ${SECRET_NAME}
+              envs:
+                - secret.env
+          YAML
+          fi
           kubectl kustomize "$work" > "$work/final.yaml"
 
           if grep -qE '^kind: Namespace$' "$work/final.yaml"; then
