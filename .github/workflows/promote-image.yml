@@ -102,8 +102,9 @@ jobs:
             echo "$dst:$TAG already holds this exact image; nothing to copy."
           else
             # 3. Registry-to-registry copy of the manifest and layers, as-is.
-            #    No build, no "docker pull" to disk.
-            docker buildx imagetools create --tag "$dst:$TAG" "$src@$digest"
+            #    No build, no "docker pull" to disk. Without --prefer-index=false,
+            #    buildx wraps a single image in a new index, which changes the digest.
+            docker buildx imagetools create --prefer-index=false --tag "$dst:$TAG" "$src@$digest"
           fi
 
           # 4. Prove it: the copy must have the identical digest.
