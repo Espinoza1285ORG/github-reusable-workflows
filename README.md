@@ -1,6 +1,18 @@
 # github-reusable-workflows
 
-CI/CD logic shared by the other repositories.
+CI/CD logic shared by the other repositories, so each pipeline step is written,
+tested and fixed in one place.
+
+**Technologies:** GitHub Actions, Bash, Terraform and Terragrunt, Docker Buildx,
+Trivy, Azure CLI, kubectl with Kustomize, ruff and pytest.
+
+## Structure
+
+```
+.github/workflows/     the reusable workflows, plus ci.yml, which checks this repository
+actions/               composite actions used by several workflows
+tests/fixtures/        a small sample app that CI tests, builds and scans
+```
 
 | Reusable workflow | Does | Needs Azure |
 |---|---|---|
@@ -23,7 +35,7 @@ CI/CD logic shared by the other repositories.
 A **reusable workflow** is a set of jobs another workflow calls. A **composite
 action** is a set of steps used inside a job.
 
-## Usage
+## Prerequisites, authentication and usage
 
 Always pin a release tag, never `main`:
 
@@ -41,7 +53,14 @@ jobs:
 ```
 
 The caller's GitHub environment must hold `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`
-and `AZURE_SUBSCRIPTION_ID`. Sign-in uses OIDC, so there is no client secret.
+and `AZURE_SUBSCRIPTION_ID`. Sign-in uses OIDC, so there is no client secret. The
+identity must trust the caller's repository and environment through a federated
+credential, and needs the Azure roles listed under
+[App workflow inputs](#app-workflow-inputs).
+
+These workflows can't be started from this repository. Run them from the caller's
+Actions tab: **Terragrunt plan / apply / destroy** in terraform-azure-live, **CD**,
+**Deploy an existing image** and **Promote to prod** in python-demo-app.
 
 ## Inputs
 
@@ -150,6 +169,33 @@ value takes effect at the next deploy, which starts new pods.
 Identity permissions needed: **publish** AcrPush on the registry; **promote**
 AcrPull on the source and AcrPush on the target; **deploy** AKS Namespace User
 and AKS RBAC Writer on the managed namespace only.
+
+## Releasing a change
+
+Merge the pull request, wait for CI on `main`, then tag the merge commit and
+publish a release. Callers get the change only when they update their `@vX.Y.Z`.
+CI can't run the workflows that need Azure (marked "Yes" in the table above), so
+try those in dev first.
+
+## Troubleshooting
+
+| Problem | Cause | Fix |
+|---|---|---|
+| `GITHUB_TOKEN is not set, unable to resolve the latest version of kubelogin` | No kubelogin version was given, so the action looked up the latest | Fixed in v0.5.1: the version is pinned |
+| `Digest changed during the copy` when promoting | `docker buildx imagetools create` wrapped the image in a new index, which has its own digest | Fixed in v0.5.2: `--prefer-index=false` copies it exactly |
+| `already exists with a DIFFERENT digest` when promoting | The target registry holds another image under that tag, e.g. from a failed older promotion | Merge a new commit and promote its tag. Tags are never overwritten |
+| `secret-name is set, but APP_SECRET_KEY is empty` | The GitHub environment has no such secret | Add it under Settings > Environments, then run the deploy again |
+| The workflow isn't found, or a fix has no effect | The caller uses a tag that doesn't exist yet, or an older one | Release first, then update the caller |
+| Azure sign-in fails | The caller lacks `id-token: write` or `secrets: inherit`, or the federated credential doesn't match | Compare with [the usage example](#prerequisites-authentication-and-usage) |
+
+If `aks-deploy` fails, its **Diagnostics** step shows the pods, events and app logs.
+
+## Destroying safely
+
+This repository creates nothing in Azure by itself. `terragrunt-destroy.yml`
+deletes what the caller chooses, after the target is typed exactly. The steps and
+the safe order are in
+[terraform-azure-live](https://github.com/Espinoza1285ORG/terraform-azure-live#destroying-safely).
 
 ## Upgrading from v0.1.0
 
