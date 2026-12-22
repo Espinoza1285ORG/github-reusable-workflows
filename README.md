@@ -74,6 +74,16 @@ Actions tab: **Terragrunt plan / apply / destroy** in terraform-azure-live, **CD
 `deploy-aks` sets Terragrunt's `deploy_aks` feature flag (`TG_FEATURE`). The AKS
 unit in the caller's repository decides what the flag does.
 
+The Terragrunt jobs also:
+
+- pass the GitHub environment variables `INFRA_PRINCIPAL_ID` (the pipeline
+  identity) and `STUDENT_PRINCIPAL_ID` (the student) to Terragrunt, which reads
+  them with `get_env()`. They are object IDs for role assignments, kept out of the
+  repositories. `bootstrap/oidc-setup.sh` in terraform-azure-live sets them
+- sign in to the Azure CLI with OIDC and install kubelogin `v0.2.22`, so
+  Terraform's Helm provider can sign in to AKS. Terraform itself signs in with the
+  `ARM_*` variables
+
 ## App workflows
 
 The app's CI/CD (e.g. `python-demo-app`) chains them like this:
